@@ -519,6 +519,40 @@ def select_scenes(
     return result
 
 
+MANUAL_SKIP = "existing_manual_or_ui_entity_preserved"
+
+
+def owned_identities(previous: dict | None, address_format: str | None) -> set:
+    return {
+        (entity["platform"], manifest_identity(entity, previous, address_format))
+        for entity in (previous or {}).get("entities", [])
+    }
+
+
+def manual_entity_addresses(
+    existing: dict | None,
+    previous: dict | None,
+    ui_addresses: set[str],
+    address_format: str | None = None,
+) -> set[str]:
+    """Addresses of entities the SI configured by hand (YAML or KNX UI)."""
+    owned = owned_identities(previous, address_format)
+    result = {
+        canonical for address in ui_addresses if (canonical := _address(str(address)))
+    }
+    for platform, entries in raw_platform_lists(existing).items():
+        if platform in NON_ENTITY_PLATFORMS:
+            continue
+        for entry in entries if isinstance(entries, list) else []:
+            if (
+                isinstance(entry, dict)
+                and (platform, row_identity(platform, entry, address_format))
+                not in owned
+            ):
+                result |= _addresses(entry)
+    return result
+
+
 def filter_existing(
     plan: dict,
     existing: dict,
@@ -529,23 +563,10 @@ def filter_existing(
     """Keep manual YAML and UI entities authoritative across all platforms."""
     existing = raw_platform_lists(existing)
     indexed_rows(existing, address_format)
-    owned = {
-        (entity["platform"], manifest_identity(entity, previous, address_format))
-        for entity in (previous or {}).get("entities", [])
-    }
-    manual_addresses = {
-        canonical for address in ui_addresses if (canonical := _address(str(address)))
-    }
-    for platform, entries in existing.items():
-        if platform in NON_ENTITY_PLATFORMS:
-            continue
-        for entry in entries if isinstance(entries, list) else []:
-            if (
-                isinstance(entry, dict)
-                and (platform, row_identity(platform, entry, address_format))
-                not in owned
-            ):
-                manual_addresses |= _addresses(entry)
+    owned = owned_identities(previous, address_format)
+    manual_addresses = manual_entity_addresses(
+        existing, previous, ui_addresses, address_format
+    )
     result = deepcopy(plan)
     result["config"], result["entities"] = {}, []
     result["skipped"] = list(plan.get("skipped", []))
@@ -1360,6 +1381,24 @@ class ProjectDeployer:
         )
         return {key: manifest[key] for key in keys if key in manifest}
 
+    async def _manual_skips_hold(
+        self, previous: dict, module: Any, address_format: str | None
+    ) -> bool:
+        skipped = {
+            item["address"]
+            for item in previous.get("skipped", [])
+            if item.get("reason") == MANUAL_SKIP and item.get("address")
+        }
+        if not skipped:
+            return True
+        from homeassistant.config import async_hass_config_yaml
+
+        configured = await async_hass_config_yaml(self.hass)
+        manual = manual_entity_addresses(
+            configured.get("knx"), previous, self._ui_addresses(module), address_format
+        )
+        return skipped <= manual
+
     def _require_bus_connection(self, module: Any) -> None:
         """Refuse to touch configuration while the KNX tunnel is down.
 
@@ -1498,6 +1537,9 @@ class ProjectDeployer:
                     and (previous.get("parsedProjectDigest") == parsed_hash)
                     and previous.get("status") in ("completed", "partial")
                     and previous.get("sceneSelection", []) == selection
+                    # Manual skips depend on the site's other configuration, not on
+                    # the project: if a manual twin was removed, plan again.
+                    and await self._manual_skips_hold(previous, module, address_format)
                 ):
                     try:
                         await self._verify_configuration(previous)
