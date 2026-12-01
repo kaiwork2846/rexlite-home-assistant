@@ -329,6 +329,19 @@ class FileTests(unittest.TestCase):
             m._addresses(manual), {"1/0/1", "2/0/1", "2/0/2", "2/0/3", "2/0/4"}
         )
 
+    def test_event_and_expose_addresses_do_not_preserve_entities(self):
+        # A knx: event:/expose: block only listens or sends; it is not a manual
+        # entity, so the generated entity on the same address must still deploy.
+        existing = {
+            "event": [{"address": ["1/0/1", "2/0/1"]}],
+            "expose": [{"address": "1/0/1", "type": "binary", "entity_id": "x.y"}],
+        }
+        plan, combined = m.filter_existing(PLAN, existing, None, set())
+        self.assertEqual(plan["entityCount"], 2)
+        self.assertEqual(plan["skipped"], [])
+        self.assertEqual(combined["event"], existing["event"])
+        self.assertEqual(combined["expose"], existing["expose"])
+
     def test_disabled_ui_entity_collision(self):
         module = types.SimpleNamespace(
             group_address_entities={},
@@ -1058,6 +1071,50 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((self.root / m.GENERATED).exists())
         self.assertEqual(self.reload_calls, 2)
         self.assertEqual(await self.writer.status(FINGERPRINT), result)
+        self.assertFalse((self.root / m.JOURNAL).exists())
+
+    async def test_disconnected_bus_changes_no_configuration(self):
+        original = (self.root / "configuration.yaml").read_bytes()
+        self.module.xknx = types.SimpleNamespace(
+            connection_manager=types.SimpleNamespace(
+                state=types.SimpleNamespace(name="DISCONNECTED")
+            )
+        )
+        result = await self.writer.deploy(FINGERPRINT)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["error"], "knx_not_connected")
+        self.assertEqual((self.root / "configuration.yaml").read_bytes(), original)
+        self.assertFalse((self.root / m.GENERATED).exists())
+        self.assertEqual(self.reload_calls, 0)
+        self.module.xknx.connection_manager.state.name = "CONNECTED"
+        result = await self.writer.deploy(FINGERPRINT)
+        self.assertEqual(result["status"], "completed")
+
+    async def test_hung_reload_reports_restart_and_keeps_recovery_journal(self):
+        # Live: xknx.stop() waits forever on the telegram queue with the tunnel
+        # down; the timeout cancels the unload and HA keeps the entry stuck.
+        entry = types.SimpleNamespace(state=types.SimpleNamespace(name="LOADED"))
+        self.hass.config_entries.async_get_entry = lambda entry_id: entry
+
+        async def hang(entry_id):
+            self.reload_calls += 1
+            entry.state.name = "UNLOAD_IN_PROGRESS"
+            await asyncio.Event().wait()
+
+        self.hass.config_entries.async_reload = hang
+        with patch.object(m, "RELOAD_TIMEOUT", 0.01):
+            result = await self.writer.deploy(FINGERPRINT)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(
+            result["error"], "knx_reload_timeout:rollback_failed:ha_restart_required"
+        )
+        self.assertEqual(self.reload_calls, 1)
+        self.assertTrue((self.root / m.JOURNAL).exists())
+        # After the restart the next deploy finishes the rollback, then deploys.
+        entry.state.name = "LOADED"
+        self.hass.config_entries.async_reload = self.reload
+        result = await self.writer.deploy(FINGERPRINT)
+        self.assertEqual(result["status"], "completed")
         self.assertFalse((self.root / m.JOURNAL).exists())
 
     async def test_schema_failure_changes_no_configuration(self):
