@@ -904,6 +904,80 @@ class KNXProjectMappingTests(unittest.TestCase):
         switch = result["config"]["switch"][0]
         self.assertEqual(switch["address"], table[(name, "開關")])
 
+    def _thermostat_panel(self, receiver_on=()):
+        """A VRF thermostat panel (GVS SKtt-like) with no air conditioner.
+
+        Command objects only send; status objects take writes. `receiver_on`
+        names commands that some other device does receive.
+        """
+        roles = [
+            ("開關", 1, 1, False),
+            ("開關狀態", 1, 1, True),
+            ("設定溫度", 9, 1, False),
+            ("設定溫度狀態", 9, 1, True),
+            ("模式", 20, 105, False),
+            ("模式狀態", 20, 105, True),
+            ("風速", 5, 1, False),
+            ("風速狀態", 5, 1, True),
+            ("室溫", 9, 1, None),
+        ]
+        groups, objects, table = [], {}, {}
+        for number, (role, main, sub, writable) in enumerate(roles):
+            address = f"1/2/{number}"
+            groups.append(ga(address, f"測試-冷氣 {role}", main, sub))
+            objects[f"1.1.22/O-{number}"] = {
+                "device_address": "1.1.22",
+                "channel": "",
+                "text": "VRF",
+                "dpts": [{"main": main, "sub": sub}],
+                "flags": {
+                    "communication": True,
+                    "read": False,
+                    "write": bool(writable),
+                    "transmit": True,
+                },
+                "group_address_links": [address],
+            }
+            if role in receiver_on:
+                objects[f"1.1.50/O-{number}"] = {
+                    "device_address": "1.1.50",
+                    "channel": "",
+                    "text": "Gateway",
+                    "dpts": [{"main": main, "sub": sub}],
+                    "flags": {"communication": True, "write": True},
+                    "group_address_links": [address],
+                }
+            table[role] = address
+        return project(*groups, objects=objects), table
+
+    def test_thermostat_without_air_conditioner_has_ha_as_its_gateway(self):
+        p, table = self._thermostat_panel()
+        result = mapper.plan_project(p)
+        self.assertNotIn("switch", result["config"])
+        (climate,) = result["config"]["climate"]
+        # HA writes what the panel shows, and listens to what the panel asks.
+        self.assertEqual(climate["on_off_address"], table["開關狀態"])
+        self.assertEqual(climate["on_off_state_address"], table["開關"])
+        self.assertEqual(climate["target_temperature_address"], table["設定溫度狀態"])
+        self.assertEqual(climate["target_temperature_state_address"], table["設定溫度"])
+        self.assertEqual(climate["controller_mode_address"], table["模式狀態"])
+        self.assertEqual(climate["controller_mode_state_address"], table["模式"])
+        self.assertEqual(climate["fan_speed_address"], table["風速狀態"])
+        self.assertEqual(climate["fan_speed_state_address"], table["風速"])
+        self.assertEqual(climate["temperature_address"], table["室溫"])
+        self.assertEqual(result["skipped"], [])
+
+    def test_thermostat_with_a_partial_receiver_is_still_rejected(self):
+        # A gateway that takes on/off but not the rest is a project to fix,
+        # not one HA should half-replace.
+        p, _ = self._thermostat_panel(receiver_on=("開關",))
+        result = mapper.plan_project(p)
+        self.assertNotIn("climate", result["config"])
+        self.assertNotIn("switch", result["config"])
+        self.assertIn(
+            "command_address_not_writable", {s["reason"] for s in result["skipped"]}
+        )
+
     def test_every_climate_setpoint_goes_16_to_30(self):
         # REXLiTE 2026-11-05: 16..30 °C whatever the brand (the BTPG Daikin
         # range), on a Contract air conditioner and on an installer dialect.

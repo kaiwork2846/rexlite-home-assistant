@@ -17,7 +17,7 @@ from typing import Any
 
 MAX_GROUP_ADDRESSES = 65535
 MAX_ENTITIES = 2000
-MAPPER_REVISION = 18
+MAPPER_REVISION = 19
 
 # DPT 5.100 "fan stage": GVS BTPG air-conditioner gateways (REXLiTE ETS App
 # 0.35.0) and the HERA 7TS/3TS screens send 0 for auto and 1..4 for low,
@@ -169,6 +169,11 @@ NAME_ROLES = {
     "brightness command": "absolutesetvaluecontrol",
     "亮度": "absolutesetvaluecontrol",
     "brightness": "absolutesetvaluecontrol",
+    # "開關狀態" before "狀態": the name has no separator in between, so without
+    # it an air conditioner's on/off status (2026 Taipei expo SKtt, 0.1.67) fell
+    # through to a writable 1-bit switch of its own.
+    "開關狀態": "infoonoff",
+    "on/off status": "infoonoff",
     "開關指令": "switchonoff",
     "on/off command": "switchonoff",
     "switch command": "switchonoff",
@@ -328,6 +333,23 @@ CLIMATE_ROLE_FIELDS = {
     "VAL": ("target_temperature_address", {(9, 1)}),
     "VAL-FB": ("target_temperature_state_address", {(9, 1)}),
     "VAL-REAL-FB": ("temperature_address", {(9, 1)}),
+}
+
+# A thermostat panel with no air conditioner on the bus (REXLiTE 2026-12-01,
+# the 2026 Taipei expo's GVS SKtt in VRF mode, user's choice): its command
+# objects only send and nothing in the project receives them, while its status
+# objects take writes so a gateway can report back. Home Assistant is then that
+# gateway (the air conditioner is integrated another way, or simulated): it
+# writes the status address (the panel shows it) and listens on the command
+# address (what the panel asks for). Only when no command of the unit has a
+# receiver at all, and every command has such a writable status partner;
+# otherwise command_address_not_writable stands.
+VIRTUAL_GATEWAY_PAIRS = {
+    "address": "state_address",
+    "target_temperature_address": "target_temperature_state_address",
+    "controller_mode_address": "controller_mode_state_address",
+    "operation_mode_address": "operation_mode_state_address",
+    "fan_speed_address": "fan_speed_state_address",
 }
 
 # Home Assistant's KNX climate YAML schema rejects an entity without these.
@@ -998,6 +1020,25 @@ class _Planner:
         )
         self.used.update(addresses)
 
+    def _virtual_gateway(self, fields: dict[str, str], unreceived: list[str]) -> bool:
+        """Swap a receiver-less thermostat's command and status addresses.
+
+        See VIRTUAL_GATEWAY_PAIRS. Mutates `fields` only when it returns True.
+        """
+        commands = [field for field in fields if field in VIRTUAL_GATEWAY_PAIRS]
+        if "target_temperature_address" not in fields or sorted(unreceived) != sorted(
+            commands
+        ):
+            return False
+        for field in commands:
+            status = fields.get(VIRTUAL_GATEWAY_PAIRS[field])
+            if status is None or not self.has_flag(status, "write"):
+                return False
+        for field in commands:
+            state = VIRTUAL_GATEWAY_PAIRS[field]
+            fields[field], fields[state] = fields[state], fields[field]
+        return True
+
     def _impulse_travel_times(self, address: str) -> dict[str, int]:
         description = self.groups[address].get("description")
         if not isinstance(description, str):
@@ -1022,6 +1063,7 @@ class _Planner:
         fields: dict[str, str] = {}
         mentioned = {address for _, address in refs if address in self.groups}
         error = None
+        unreceived: list[str] = []
         for role, address in refs:
             if role not in ROLE_FIELDS:
                 continue
@@ -1044,9 +1086,10 @@ class _Planner:
                 and self.objects[address]
                 and not self.has_flag(address, "write")
             ):
-                error = "command_address_not_writable"
-                break
+                unreceived.append(field)
             fields[field] = address
+        if not error and unreceived and not self._virtual_gateway(fields, unreceived):
+            error = "command_address_not_writable"
         if error:
             self.blocked.update(mentioned)
             for address in mentioned:
