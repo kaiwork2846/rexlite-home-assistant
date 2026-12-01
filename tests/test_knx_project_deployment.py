@@ -778,6 +778,24 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
         fresh._schema = self.schema
         self.assertEqual(await fresh.status(FINGERPRINT), result)
 
+    async def test_reupload_plans_again_after_manual_twin_is_removed(self):
+        # Live 2026-12-01: a knx: event: block skipped the lights; after the block
+        # was removed, re-uploading the same file returned the stale partial result.
+        root = self.root / "configuration.yaml"
+        root.write_text(
+            "default_config:\nknx:\n  switch:\n  - name: Manual\n    address: 1/0/1\n"
+        )
+        result = await self.writer.deploy(FINGERPRINT)
+        self.assertEqual(result["status"], "partial", result)
+        self.assertEqual(result["entityCount"], 1)
+        text = root.read_text().replace(
+            "knx:\n  switch:\n  - name: Manual\n    address: 1/0/1\n", ""
+        )
+        root.write_text(text)
+        result = await self.writer.deploy(FINGERPRINT)
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(result["entityCount"], 2)
+
     @staticmethod
     def pairing_plans():
         old = {

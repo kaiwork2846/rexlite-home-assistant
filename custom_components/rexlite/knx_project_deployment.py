@@ -1497,6 +1497,13 @@ class ProjectDeployer:
                     and previous.get("mapperRevision") == MAPPER_REVISION
                     and (previous.get("parsedProjectDigest") == parsed_hash)
                     and previous.get("status") in ("completed", "partial")
+                    # Skips caused by manual/UI entities depend on the site's other
+                    # configuration, not on the project: plan again so an entity
+                    # whose manual twin was removed is deployed on re-upload.
+                    and not any(
+                        item.get("reason") == "existing_manual_or_ui_entity_preserved"
+                        for item in previous.get("skipped", [])
+                    )
                     and previous.get("sceneSelection", []) == selection
                 ):
                     try:
