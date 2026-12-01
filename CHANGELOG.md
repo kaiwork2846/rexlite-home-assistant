@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.65
+
+- **修正：KNX 連不到閘道時上傳 knxproj，部署卡住、回滾失敗，KNX 整合一直離線到 HA 重啟。** 部署要重新載入 KNX 整合；tunnel 斷線時 xknx 停止會一直等傳送佇列清空，60 秒逾時把卸載取消，設定項目卡在 `UNLOAD_IN_PROGRESS`，回滾再載入也被 HA 拒絕（`OperationNotAllowed`）。2026-12-01 建材展場（閘道 IP 從 DHCP 換掉）實際發生。
+  - 寫入任何設定前先確認 KNX 已連線；沒連上就回 `knx_not_connected`，設定與實體都不動。
+  - 重新載入逾時回 `knx_reload_timeout`；設定項目已卡住時回滾回 `ha_restart_required`（錯誤碼 `…:rollback_failed:ha_restart_required`），並保留交易紀錄，HA 重啟後下一次部署先把回滾做完再部署。
+- **修正：設定檔有 `knx: event:`（或 `expose:`）監聽某些群組位址時，同位址的燈等實體被當成「已手動設定」而略過。** `event`／`expose` 只監聽或送出電報、不建立實體，不再算進手動位址。展場的狀態回音 package 用 `knx: event:` 聽 12 盞燈的指令位址，上傳後只部署了 9 個感測、12 盞燈全被略過（`existing_manual_or_ui_entity_preserved`）。
+- 測試：斷線時不改設定、重新載入卡住時回報需重啟且重啟後可恢復、`event`／`expose` 位址不擋實體。
+
 ## 0.1.64
 
 - **修正：更新或重新啟動後，REXLiTE AI 設定項目停在「未載入」、雲端連線不再恢復。** 0.1.7 起 `manifest.json` 的 `after_dependencies` 陸續列了 KNX、MQTT、Thread、備份、藍芽、recorder 等整合；HA 啟動時會等它們，而且其中任何一個啟動失敗（例如 KNX YAML 有一行不合法），HA 就拒絕載入 REXLiTE AI：記錄檔出現 `Unable to set up dependencies of 'rexlite'. Setup failed for dependencies: ['knx']`，設定項目顯示「未載入」，雲端通道不會啟動，也就無法從平台遠端修復。從沒有這些相依的 v0.1.5 直接升級的主機最容易遇到。
