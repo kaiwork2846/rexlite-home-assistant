@@ -23,13 +23,28 @@ cached segment of a camera that is no longer configured makes the recording
 maintainer fail every cycle (``frigate/record/maintainer.py``), for every
 other camera too.
 
-A camera's detect stream is decoded in software (``hwaccel_args: []``).
-Frigate's ``auto`` picks VAAPI on Intel hubs, and on 2026-10-23 VAAPI failed
-on a VIGI C540V sub stream every 30–40 s (``Failed to sync surface``); after
-about 300 ffmpeg restarts Frigate ran out of file descriptors, its watchdog
-thread died and the camera stayed without frames until Frigate restarted. A
-small detect stream at 5 fps costs little CPU. ``[]`` and not ``""``: an
-empty string makes ``/api/config/set`` delete the key, back to ``auto``.
+These Frigates decode a camera's detect stream in software
+(``hwaccel_args: []``). Frigate's ``auto`` picks VAAPI on Intel hubs, and on
+2026-10-23 VAAPI failed on a VIGI C540V sub stream every 30–40 s (``Failed to
+sync surface``); after about 300 ffmpeg restarts Frigate ran out of file
+descriptors, its watchdog thread died and the camera stayed without frames
+until Frigate restarted. A small detect stream at 5 fps costs little CPU.
+``[]`` and not ``""``: an empty string makes ``/api/config/set`` delete the
+key, back to ``auto``.
+
+REXLiTE NVR, the hubs' own Frigate from 0.18.4 on, needs neither of the two
+(``is_rexlite_nvr``: its version says ``-rexlite``):
+
+* It decodes a camera in software by itself when the GPU fails, and the user
+  chooses between the GPUs of Intel and NVIDIA. An empty ``hwaccel_args``
+  would keep a camera on the CPU whatever is chosen, so the hub writes none.
+  The cameras it added to an older Frigate lose theirs once the hub finds a
+  REXLiTE NVR, a few every minute, because each connects its detect stream
+  again (``hand_over_decoding``). ``decoding`` in the hub's storage and in
+  its backups says who decides: ``hub``, or ``nvr`` from then on. An empty
+  list found under ``nvr`` was written by a person, and stays.
+* It applies saved settings as they are: ``POST /api/restart`` answers
+  ``restarting: false``, and a job goes on without waiting (``_restart``).
 
 Frigate 0.16 leaks file descriptors on every ffmpeg restart. A camera whose
 stream drops now and then (a reboot, a network blip, an encoder change) adds
@@ -191,6 +206,13 @@ CAPTURE_CHECK_SECONDS = 60
 # Wait between automatic restarts, longer each time one did not help.
 RECOVERY_BACKOFF = (1800, 3600, 7200, 14400, 28800)
 DEFAULT_RTSP_PORT = 554
+# REXLiTE NVR starts a camera three times on the GPU before it gives up on it,
+# and waits up to 30 s for each: a new camera gets this much more time.
+GPU_FALLBACK_SECONDS = 60
+# Cameras handed over to REXLiTE NVR at a time (once a minute), and how long
+# the hub waits after the NVR refused it.
+HAND_OVER_CAMERAS = 5
+HAND_OVER_RETRY_SECONDS = 3600
 # Remembered camera passwords kept per hub (oldest go first).
 MAX_CREDENTIALS = 200
 # Live stream names the hub gives and may rename (see the module docstring):
@@ -388,6 +410,7 @@ class FrigateApi:
         ``live`` is for keys no camera process reads (``friendly_name``): with
         ``requires_restart: 0`` Frigate (0.17.1 ``config_set``) swaps in the new
         configuration at once, so ``/api/config`` shows it without a restart.
+        REXLiTE NVR also applies the change to the running cameras.
         """
 
         body: dict[str, Any] = {
@@ -444,14 +467,26 @@ class FrigateApi:
         )
         _config_result(status, payload)
 
-    async def restart(self) -> None:
-        status, _payload = await _send(
-            self.session, "POST", _url(self.base_url, "/api/restart"), seconds=15
+    async def restart(self, *, force: bool = False) -> bool:
+        """Put saved settings into effect; returns whether Frigate restarts.
+
+        REXLiTE NVR applies settings saved in the last minutes instead, when
+        none of them needs a restart, and ``force`` makes it restart anyway.
+        An older Frigate always restarts and answers without ``restarting``.
+        """
+
+        status, payload = await _send(
+            self.session,
+            "POST",
+            _url(self.base_url, "/api/restart", {"force": "true"} if force else None),
+            # Applying the settings of many cameras is part of the request.
+            seconds=60,
         )
         if status != 200:
             raise FrigateError(
                 "frigate_failed", f"Frigate 無法重新啟動（HTTP {status}）"
             )
+        return not (isinstance(payload, dict) and payload.get("restarting") is False)
 
     async def latest_jpeg(self, camera: str, height: int) -> bytes:
         status, data = await _send(
@@ -669,6 +704,12 @@ async def _port_open(host: str, port: int, seconds: float = 3) -> bool:
     return True
 
 
+def is_rexlite_nvr(version: str) -> bool:
+    """Whether this Frigate is REXLiTE NVR (see the module docstring)."""
+
+    return "-rexlite" in version
+
+
 def is_placeholder(name: str, camera: dict) -> bool:
     if name != PLACEHOLDER_CAMERA:
         return False
@@ -705,6 +746,7 @@ def camera_config(
     record: bool,
     detect: bool,
     onvif: dict | None,
+    software_decode: bool,
 ) -> dict:
     """The ``cameras.<key>`` block, shaped like Frigate's own camera wizard."""
 
@@ -737,11 +779,12 @@ def camera_config(
     config: dict[str, Any] = {
         "enabled": True,
         "friendly_name": label,
-        # Software decode for detect: see the module docstring.
-        "ffmpeg": {"inputs": inputs, "hwaccel_args": []},
+        "ffmpeg": {"inputs": inputs},
         "detect": {"enabled": detect, "fps": 5},
         "record": {"enabled": record},
     }
+    if software_decode:
+        config["ffmpeg"]["hwaccel_args"] = []  # See the module docstring.
     if detect_stream.get("width") and detect_stream.get("height"):
         config["detect"]["width"] = detect_stream["width"]
         config["detect"]["height"] = detect_stream["height"]
@@ -1218,6 +1261,8 @@ class FrigateBridge:
         self.recoveries = 0
         self.last_recovery: dict | None = None
         self.capture_lock = asyncio.Lock()
+        # When cameras may be handed over to REXLiTE NVR (again).
+        self.hand_over_after = 0.0
         # Playback streams being set up (not watched yet), and whether this HA
         # has started any since it started (the minute timer then prunes).
         self.playback_pending: set[str] = set()
@@ -1233,6 +1278,8 @@ class FrigateBridge:
             "managed": dict(stored.get("managed") or {}),
             "jobs": list(stored.get("jobs") or [])[-10:],
             "credentials": dict(stored.get("credentials") or {}),
+            # Who decides how cameras are decoded (see the module docstring).
+            "decoding": "nvr" if stored.get("decoding") == "nvr" else "hub",
         }
         for job in self.data["jobs"]:
             if job.get("state") == "running":
@@ -1405,7 +1452,7 @@ class FrigateBridge:
             ):
                 continue
             try:
-                await api.restart()
+                await api.restart(force=True)
             except FrigateError as err:
                 _LOGGER.warning("Frigate restart for %s failed: %s", name, err.message)
                 return None
@@ -1421,6 +1468,53 @@ class FrigateBridge:
             self.last_recovery = {"camera": name, "at": _now()}
             return name
         return None
+
+    # Decoding ----------------------------------------------------------------
+
+    async def hand_over_decoding(self) -> list[str]:
+        """Let REXLiTE NVR decide how the hub's earlier cameras are decoded.
+
+        Takes back the software decoding the hub wrote for an older Frigate,
+        from a few cameras per call. Returns them. See the module docstring.
+        """
+
+        await self.load()
+        if not self.version or self._busy():
+            return []
+        if not is_rexlite_nvr(self.version):
+            # Somebody may have gone back to an older Frigate and its settings:
+            # its cameras are handed over again after the next update.
+            if self.data["decoding"] != "hub":
+                self.data["decoding"] = "hub"
+                await self._save()
+            return []
+        if self.data["decoding"] == "nvr" or self.clock() < self.hand_over_after:
+            return []
+        self.hand_over_after = self.clock() + HAND_OVER_RETRY_SECONDS
+        api = await self.api()
+        # As written: /api/config does not tell a camera's own setting apart.
+        cameras = _section(_yaml(await api.raw_config()).get("cameras"))
+        waiting = [
+            name
+            for name in self.data["managed"]
+            if _section(_section(cameras.get(name)).get("ffmpeg")).get("hwaccel_args")
+            == []
+        ]
+        names = waiting[:HAND_OVER_CAMERAS]
+        if names and not self._busy():
+            await api.config_set(
+                {"cameras": {name: {"ffmpeg": {"hwaccel_args": ""}} for name in names}},
+                live=True,
+            )
+            _LOGGER.info("REXLiTE NVR decides how to decode %s now", ", ".join(names))
+            waiting = waiting[HAND_OVER_CAMERAS:]
+        else:
+            names = []
+        if not waiting:
+            self.data["decoding"] = "nvr"
+            await self._save()
+        self.hand_over_after = 0.0
+        return names
 
     # Discovery and probing ---------------------------------------------------
 
@@ -2027,6 +2121,7 @@ class FrigateBridge:
                 record=request["record"],
                 detect=request["detect"],
                 onvif=onvif,
+                software_decode=not is_rexlite_nvr(self.version),
             )
             data: dict[str, Any] = {"cameras": {key: block}}
             if restream:
@@ -2045,9 +2140,7 @@ class FrigateBridge:
             raise
 
         try:
-            job.update(stage="restart", message="重新啟動 Frigate（約 1 分鐘）")
-            await api.restart()
-            await self._wait_back(api)
+            restarted = await self._restart(job, api)
             job.update(stage="verify", message="等待攝影機畫面")
             fps = await self._wait_fps(api, key)
             if fps <= 0:
@@ -2078,7 +2171,7 @@ class FrigateBridge:
             "label": request["label"],
             "fps": fps,
             "restream": restream,
-            "restarted": True,
+            "restarted": restarted,
             "snapshot": snapshot,
         }
 
@@ -2086,6 +2179,8 @@ class FrigateBridge:
         """Frames per second once the camera streams, or 0 after the timeout."""
 
         deadline = time.monotonic() + self.verify_seconds
+        if is_rexlite_nvr(self.version):
+            deadline += GPU_FALLBACK_SECONDS
         while True:
             with contextlib.suppress(FrigateError):
                 cameras = (await api.stats()).get("cameras") or {}
@@ -2096,6 +2191,15 @@ class FrigateBridge:
             if time.monotonic() >= deadline:
                 return 0.0
             await self.sleep(2)
+
+    async def _restart(self, job: dict, api: FrigateApi) -> bool:
+        """Put saved settings into effect; returns whether Frigate restarted."""
+
+        restarted = await api.restart()
+        if restarted:
+            job.update(stage="restart", message="重新啟動 Frigate（約 1 分鐘）")
+            await self._wait_back(api)
+        return restarted
 
     async def _wait_back(self, api: FrigateApi) -> None:
         deadline = time.monotonic() + self.restart_seconds
@@ -2112,9 +2216,9 @@ class FrigateBridge:
     async def _take_out(
         self, job: dict, api: FrigateApi, key: str, restreams: list[str]
     ) -> bool:
-        """Drop a camera and its restreams, then restart Frigate to stop it.
+        """Drop a camera and its restreams, and make Frigate stop it.
 
-        Returns whether Frigate was restarted.
+        Returns whether Frigate was restarted for it.
         """
 
         config = await api.config()
@@ -2137,10 +2241,7 @@ class FrigateBridge:
             await self.go2rtc.remove(name)
         if "cameras" not in data:
             return False
-        job.update(stage="restart", message="重新啟動 Frigate（約 1 分鐘）")
-        await api.restart()
-        await self._wait_back(api)
-        return True
+        return await self._restart(job, api)
 
     async def _drain(self, job: dict, api: FrigateApi, *keys: str) -> None:
         """Stop cameras live so Frigate drops their cached recording segments."""
@@ -2208,11 +2309,17 @@ class FrigateBridge:
         hides camera passwords, and a restored camera needs them.
         """
 
+        await self.load()
         api = await self.api()
         sections = camera_backup_sections(_yaml(await api.raw_config()))
         if not sections["cameras"]:
             return None
-        return {"version": CAMERA_BACKUP_VERSION, "frigate": self.version, **sections}
+        return {
+            "version": CAMERA_BACKUP_VERSION,
+            "frigate": self.version,
+            "decoding": self.data["decoding"],
+            **sections,
+        }
 
     async def start_restore(self, saved: dict, operation_id: str) -> dict:
         """Write a backup's 攝影機設定 back, as one ``restore`` job."""
@@ -2244,7 +2351,14 @@ class FrigateBridge:
         if not live:
             raise FrigateError("frigate_failed", "無法讀取 Frigate 設定")
         continuous = _continuous(await api.config(fresh=True))
-        target = restored_config(live, saved, continuous=continuous)
+        decoding = "nvr" if is_rexlite_nvr(self.version) else "hub"
+        plan = {
+            "live": live,
+            "saved": saved,
+            "continuous": continuous,
+            "decoding": decoding,
+        }
+        target = restored_config(**plan)
         changes = restore_changes(live, target)
         result: dict[str, Any] = {
             "cameras": len(target["cameras"]),
@@ -2255,8 +2369,8 @@ class FrigateBridge:
             "trimmed": False,
         }
         if not changes["same"]:
-            plan = {"live": live, "saved": saved, "continuous": continuous}
             await self._write_restore(job, api, plan, target, changes, result)
+        self.data["decoding"] = decoding
         try:
             result["alarms"] = await self._point_alarms(job, list(target["cameras"]))
         except Exception:  # noqa: BLE001 - the cameras are back either way
@@ -2313,10 +2427,7 @@ class FrigateBridge:
             job.update(stage="configure", message="寫入攝影機設定")
             await api.config_save(_dump_yaml(target))
 
-        job.update(stage="restart", message="重新啟動 Frigate（約 1 分鐘）")
-        await api.restart()
-        await self._wait_back(api)
-        result["restarted"] = True
+        result["restarted"] = await self._restart(job, api)
         for name in live_streams:
             if name not in streams:
                 await self.go2rtc.remove(name)
@@ -2346,9 +2457,7 @@ class FrigateBridge:
         except FrigateError as err:
             if err.code != "frigate_config_rejected":
                 raise
-        target = restored_config(
-            live, plan["saved"], continuous=plan["continuous"], trim=True
-        )
+        target = restored_config(**plan, trim=True)
         try:
             await api.config_save(_dump_yaml(staged_config(target, live, draining)))
         except FrigateError as err:
@@ -2409,15 +2518,12 @@ class FrigateBridge:
         renamed: dict[str, str] = {}
         if "name" in changes and changes["name"] != current.get("friendly_name"):
             renamed["friendly_name"] = changes["name"]
-        # See the module docstring: recording only starts after a restart.
-        restart = changes.get("record") is True and not before["record"]
         job.update(stage="configure", message="寫入 Frigate 設定")
-        fps = None
-        if restart:
+        restarted, fps = False, None
+        # See the module docstring: recording only starts after a restart.
+        if changes.get("record") is True and not before["record"]:
             await api.config_set({"cameras": {camera: {**sections, **renamed}}})
-            job.update(stage="restart", message="重新啟動 Frigate（約 1 分鐘）")
-            await api.restart()
-            await self._wait_back(api)
+            restarted = await self._restart(job, api)
             job.update(stage="verify", message="等待攝影機畫面")
             fps = await self._wait_fps(api, camera)
         else:
@@ -2435,7 +2541,7 @@ class FrigateBridge:
         return {
             "camera": camera,
             "name": str(after.get("friendly_name") or camera),
-            "restarted": restart,
+            "restarted": restarted,
             "fps": fps,
             "settings": camera_settings(after),
         }
@@ -2596,14 +2702,12 @@ class FrigateBridge:
         await api.config_set(
             {"cameras": {camera: {"detect": {"width": width, "height": height}}}}
         )
-        job.update(stage="restart", message="重新啟動 Frigate（約 1 分鐘）")
-        await api.restart()
-        await self._wait_back(api)
+        restarted = await self._restart(job, api)
         job.update(stage="verify", message="等待攝影機畫面")
         fps = await self._wait_fps(api, camera)
         return {
             "camera": camera,
-            "restarted": True,
+            "restarted": restarted,
             "fps": fps,
             "detect": {"width": width, "height": height},
         }
@@ -3577,16 +3681,25 @@ def _continuous(resolved: dict) -> bool:
     return not ("retain" in record and "continuous" not in record)
 
 
-def adapt_camera(camera: dict, *, continuous: bool) -> dict:
+def adapt_camera(
+    camera: dict, *, continuous: bool, decoding: str | None = None
+) -> dict:
     """A backup's camera in the words of the Frigate it goes back into.
 
     Frigate refuses keys it does not know. Recording retention follows
     Frigate's own migration (``frigate/util/config.py``): ``retain`` kept
     everything (``mode: all``) or motion only; ``live.stream_name`` became
-    ``live.streams``.
+    ``live.streams``. ``decoding`` is who decides about it from now on, None
+    when nothing changed (see the module docstring).
     """
 
     camera = copy.deepcopy(camera)
+    ffmpeg = camera.get("ffmpeg")
+    if isinstance(ffmpeg, dict):
+        if decoding == "hub":
+            ffmpeg.setdefault("hwaccel_args", [])
+        elif decoding == "nvr" and ffmpeg.get("hwaccel_args") == []:
+            del ffmpeg["hwaccel_args"]
     record = camera.get("record")
     if isinstance(record, dict):
         if continuous and "retain" in record:
@@ -3632,7 +3745,7 @@ def trim_camera(camera: dict) -> dict:
 
 
 def restored_config(
-    live: dict, saved: dict, *, continuous: bool, trim: bool = False
+    live: dict, saved: dict, *, continuous: bool, decoding: str, trim: bool = False
 ) -> dict:
     """Frigate's configuration file with a backup's cameras instead of its own.
 
@@ -3643,9 +3756,17 @@ def restored_config(
 
     config = copy.deepcopy(live)
     config["cameras"] = {}
+    # Under "hub" an empty list is the hub's own (backups of 0.1.76 and older do
+    # not say it), and a REXLiTE NVR has cameras without one under both.
+    if decoding == "nvr":
+        changed = saved.get("decoding") != "nvr"
+    else:
+        changed = is_rexlite_nvr(str(saved.get("frigate") or ""))
     for name, camera in _section(saved.get("cameras")).items():
         if isinstance(camera, dict):
-            block = adapt_camera(camera, continuous=continuous)
+            block = adapt_camera(
+                camera, continuous=continuous, decoding=decoding if changed else None
+            )
             config["cameras"][name] = trim_camera(block) if trim else block
     go2rtc = dict(_section(config.get("go2rtc")))
     go2rtc.pop("streams", None)
@@ -3861,6 +3982,10 @@ def register_frigate_bridge(hass: Any) -> FrigateBridge:
             await bridge.check_capture()
         except Exception:  # noqa: BLE001 - the next minute tries again
             _LOGGER.exception("Frigate capture check failed")
+        try:
+            await bridge.hand_over_decoding()
+        except Exception:  # noqa: BLE001 - tried again after a while
+            _LOGGER.warning("Cameras still decode on the CPU", exc_info=True)
         await bridge.prune_playbacks()
 
     async_track_time_interval(

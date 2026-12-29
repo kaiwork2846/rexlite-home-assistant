@@ -105,6 +105,8 @@ class Frigate:
     ``restart`` only after a Frigate restart, ``dark`` never sends frames.
     """
 
+    version = "0.17.1-416a9b7"
+
     def __init__(
         self,
         mode: str = "live",
@@ -155,7 +157,7 @@ class Frigate:
             raise OSError("frigate restarting")
         path = parts.path
         if (method, path) == ("GET", "/api/version"):
-            return Response(200, "0.17.1-416a9b7")
+            return Response(200, self.version)
         if (method, path) == ("GET", "/api/config"):
             return Response(200, self.config)
         if (method, path) == ("GET", "/api/stats"):
@@ -170,7 +172,7 @@ class Frigate:
                         }
                         for name, fps in self.running.items()
                     },
-                    "service": {"uptime": 3707, "version": "0.17.1-416a9b7"},
+                    "service": {"uptime": 3707, "version": self.version},
                 },
             )
         if (method, path) == ("PUT", "/api/config/set"):

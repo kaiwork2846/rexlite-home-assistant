@@ -4,7 +4,7 @@
   <img src="assets/logo.png" width="250" height="100" alt="REXLiTE logo">
 </p>
 
-**目前版本：`0.1.76`**（每版變更見 [CHANGELOG.md](CHANGELOG.md)；HACS 依 GitHub Release 標籤 `vX.Y.Z` 更新）
+**目前版本：`0.1.77`**（每版變更見 [CHANGELOG.md](CHANGELOG.md)；HACS 依 GitHub Release 標籤 `vX.Y.Z` 更新）
 
 REXLiTE AI 為居家與場域提供安全、穩定的雲端服務。完成啟用後，使用者可依需求隨時開啟或關閉雲端服務，並持續掌握服務狀態。
 
@@ -62,6 +62,7 @@ REXLiTE AI `0.1.7` 新增單次上傳 ETS 工程檔流程：主機核對檔案�
 
 - MAX’Is 雲端備份：Home Assistant 備份多一個位置「MAX'Is 雲端」（`rexlite.maxis_cloud`），由 MAX’Is 平台開關。手動與自動備份都會以主機金鑰加密後存到 MAX’Is 雲端，主機故障時可換機還原。需訂閱「雲端備份」服務。
 - 備份含攝影機設定：每份備份都帶 Frigate 的攝影機、串流與群組設定（不含錄影）；還原後主機自動寫回 Frigate，換機後攝影機不用重新加入，車牌攝影機也會改向新主機回報。
+- NVR 顯示卡加速：搭配 REXLiTE NVR 0.18.4 起的版本，攝影機由 NVR 上選擇的 Intel 或 NVIDIA 顯示卡解碼，顯示卡解不了時自動改用 CPU。見 [攝影機橋接](docs/frigate-bridge.md)。
 - 投影機：EPSON、BenQ、Optoma 與任何支援 PJLink 的投影機，輸入 IP 即可加入；也可走 RS-232。見 [影音設備](docs/av-serial.md)。
 - RS-232／RS-485 影音設備：Onkyo、Integra、Pioneer、Denon、Marantz、YAMAHA 擴大機、ATEN VS481B HDMI 切換器，以及能填自訂指令的其他設備，接上主機或網路序列伺服器即可控制。見 [影音設備](docs/av-serial.md)。
 - 網通設備流量來源管理：將 HA 既有速率實體或 SNMP 計數器送至 MAX’Is，以 Mbps 顯示。TP-Link、Deco、VIGI、Zyxel 的來源設定與型號限制見 [網通設備流量](docs/network-traffic.md)。
