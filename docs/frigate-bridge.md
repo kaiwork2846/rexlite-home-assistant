@@ -56,18 +56,37 @@
 
 ### add
 
-`streams`（DESCRIBE）→ `configure`（go2rtc restream、`PUT /api/config/set`）→ `restart`（`POST /api/restart`）→ `verify`（`camera_fps > 0`）。失敗時 `rollback`。同一 `operationId` 重送回傳同一工作；同時只執行一個（`frigate_busy`）。HA 重新啟動時執行中的工作標為 `interrupted`。
+`streams`（DESCRIBE）→ `configure`（go2rtc restream、`PUT /api/config/set`）→ `restart`（`POST /api/restart`；REXLiTE NVR 不必重新啟動時沒有這個階段）→ `verify`（`camera_fps > 0`）。失敗時 `rollback`。同一 `operationId` 重送回傳同一工作；同時只執行一個（`frigate_busy`）。HA 重新啟動時執行中的工作標為 `interrupted`。
 
 - Frigate 範例攝影機 `name_of_your_camera`（路徑 `rtsp://10.0.10.10:554/rtsp`）會一併移除。
-- 偵測串流一律以軟體解碼（`ffmpeg.hwaccel_args: []`）。Frigate 預設 `auto` 在 Intel 主機會選 VAAPI；2026-10-23 Nick 林口設備的 VIGI C540V 子串流每 30–40 秒解碼失敗一次（`Failed to sync surface`），ffmpeg 重開約 300 次後 Frigate 檔案描述元用盡、看門狗執行緒停止，攝影機一直沒有畫面（平台顯示離線），重開攝影機也不會恢復。偵測串流小、5 fps，軟體解碼負擔很小。要寫 `[]` 而不是 `""`：空字串會讓 `/api/config/set` 刪掉這個鍵，又回到 `auto`。
+- REXLiTE NVR 自己決定用顯示卡或 CPU 解碼，見「REXLiTE NVR」。其他 Frigate 的偵測串流一律以軟體解碼（`ffmpeg.hwaccel_args: []`）：Frigate 預設 `auto` 在 Intel 主機會選 VAAPI；2026-10-23 Nick 林口設備的 VIGI C540V 子串流每 30–40 秒解碼失敗一次（`Failed to sync surface`），ffmpeg 重開約 300 次後 Frigate 檔案描述元用盡、看門狗執行緒停止，攝影機一直沒有畫面（平台顯示離線），重開攝影機也不會恢復。偵測串流小、5 fps，軟體解碼負擔很小。要寫 `[]` 而不是 `""`：空字串會讓 `/api/config/set` 刪掉這個鍵，又回到 `auto`。
 - go2rtc 串流網址的帳密以百分比編碼；Frigate 自己的 ffmpeg／ffprobe 路徑（無 go2rtc 時）用原始帳密，因為 Frigate 會再編碼一次。
 - 帳密只寫入主機上的 Frigate 設定；不寫入 HA 儲存、工作紀錄、結果或錯誤訊息。
+
+### REXLiTE NVR（0.18.4 起）
+
+中樞以版本辨認自家的 NVR：`/api/version` 含 `-rexlite`（例如 `0.18.4-rexlite-0664f893`）。更早的自家版本（`0.16.1-local`）與其他 Frigate 不含，照舊以軟體解碼、每次都重新啟動。
+
+顯示卡解碼：
+
+- 使用者在 NVR 的「設定 → GPU 加速」選擇 Intel 或 NVIDIA。攝影機寫了 `hwaccel_args: []` 就固定用 CPU，選哪一張顯示卡都沒有作用，所以 `add` 不寫這個鍵。
+- 顯示卡解不了某台攝影機時，NVR 連續失敗 3 次後自己改用 CPU，不會像舊版一樣耗盡檔案描述元。每次最多等約 30 秒，所以 `verify` 比其他 Frigate 多等 `GPU_FALLBACK_SECONDS`（60 秒，共 150 秒）。
+- 交接（`hand_over_decoding`）：更新 NVR 之前由中樞加入的攝影機都寫了 `[]`。中樞看到 REXLiTE NVR 後，隨看門狗每分鐘拿掉最多 `HAND_OVER_CAMERAS`（5）台的 `[]`，即時生效、不重新啟動；每台的偵測串流會重新連線，所以分批。只動中樞加入的攝影機（`managed`）和空的 `[]`，手動寫的 `preset-*` 不動。有攝影機作業進行中時不做；NVR 拒絕時隔 1 小時再試。
+- 全部交接完，中樞在自己的儲存記下 `decoding: nvr`。之後看到的 `[]` 是有人在 NVR 設定的，不再更動。中樞看到舊版 Frigate（有人回到舊版）時記回 `hub`，下次更新後重新交接。
+- 備份帶著 `decoding`（0.1.76 與更早的備份沒有，視為 `hub`）。`hub` 的備份還原到 REXLiTE NVR 時拿掉 `[]`；REXLiTE NVR 的備份還原到其他 Frigate 時，沒有寫解碼方式的攝影機補上 `[]`。
+
+重新啟動：
+
+- REXLiTE NVR 收到 `POST /api/restart` 時，剛儲存的設定能即時生效就直接套用，回 `restarting: false`；中樞不等待，工作沒有 `restart` 階段，結果的 `restarted` 為 `false`。回 `true`，或沒有這個欄位（其他 Frigate）時，照舊等它重新啟動。
+- `?force=true` 一定重新啟動，只有看門狗使用。
+
+2026-12-29 以容器實測（攝影機與 Intel 顯示卡為模擬）：`add` 在 `0.16.1-local` 需 40–46 秒，在 `0.18.4-rexlite` 需 6 秒；顯示卡一直失敗時 48 秒、完全沒有回應時 67 秒，之後由 CPU 解碼。7 台攝影機由 `0.16.1-local` 更新後分兩批交接，每台約 6 秒沒有畫面，NVR 沒有重新啟動。
 
 ### 擷取看門狗（自動重啟 Frigate）
 
 Frigate 0.16 每次 ffmpeg 重開都會漏掉檔案描述元；攝影機串流偶爾斷線（重開機、網路抖動、改畫質）累積幾週後，看門狗執行緒停止，這台攝影機一直 0 fps（平台顯示離線），但攝影機本身、go2rtc 即時影像、ONVIF 設定都正常，只有重啟 Frigate 會恢復（2026-11-13 Nick 林口設備，Frigate 已跑 19.7 天）。
 
-- HA 每 60 秒檢查一次（`check_capture`）：啟用中、非範例的攝影機連續 `STALL_SECONDS`（300 秒）沒有畫面，且它的 RTSP 埠（來源網址的 port，預設 554）連得上，就 `POST /api/restart`。
+- HA 每 60 秒檢查一次（`check_capture`）：啟用中、非範例的攝影機連續 `STALL_SECONDS`（300 秒）沒有畫面，且它的 RTSP 埠（來源網址的 port，預設 554）連得上，就 `POST /api/restart?force=true`（沒有 `force` 時 REXLiTE NVR 可能只套用設定；其他 Frigate 不理會它）。
 - 攝影機 RTSP 埠連不上＝真的離線（斷電、拔線），不重啟，免得中斷其他攝影機錄影。
 - 有攝影機作業（加入、移除、設定）進行中不檢查；重啟沒有用時拉長間隔：30 分、1、2、4、8 小時；所有攝影機恢復畫面後歸零。
 - `status` 的 `frigate.recovery` 帶最近一次自動重啟 `{camera, at}`（HA 重開後清空）；HA log 也有一行 warning。
@@ -149,7 +168,7 @@ Frigate 設定的 `cameras.<camera>.live.streams`（{名稱: go2rtc 串流}）�
 - 對應：restream 播的是 ONVIF `GetStreamUri` 路徑相同、且包含 restream 來源全部 query 參數的那個 profile（攝影機可能另加 `unicast=true` 等），只有一個符合才算。`camera_info` 先依 profile 順序猜（第一個主串流、第二個子串流），猜出要改名才查 `GetStreamUri` 確認；名稱都對時不多送請求。
 - 寫法：一次 `PUT /api/config/set`，以 query 參數依序先刪掉 `cameras.<camera>.live.streams`、再逐一寫回（`config_data` 只會新增或修改，改名的串流會排到最後），`requires_restart: 0`：沒有攝影機程序讀這個鍵，立即生效、不重啟 Frigate。名稱含 `.` 或是數字、或串流值會被 Frigate 當 Python 常值解析時，不改。
 - 有攝影機作業（加入、移除、設定）進行中時不改，下次 `camera_info` 再補。失敗只記 warning（`Could not rename the live streams of …`），畫質照樣已改好。
-- 偵測尺寸：Frigate 把偵測畫面縮放到 `detect.width`×`detect.height`（`add` 取偵測串流當時的尺寸）。`quality` 把偵測串流改成另一種長寬比（例如 640×480 → 640×360）、而 `detect` 仍是舊尺寸時，主機以背景 `configure` 工作寫入新尺寸並重啟 Frigate（約 1 分鐘，回 `restarting: true`），否則快照與偵測會被壓扁；平台攝影機頁會顯示這個工作。只放大縮小（長寬比差 3% 以內）或 `detect` 是手動設定的尺寸，不動。另一個攝影機作業進行中時這次不改（warning `Kept the detect size of …`）。
+- 偵測尺寸：Frigate 把偵測畫面縮放到 `detect.width`×`detect.height`（`add` 取偵測串流當時的尺寸）。`quality` 把偵測串流改成另一種長寬比（例如 640×480 → 640×360）、而 `detect` 仍是舊尺寸時，主機以背景 `configure` 工作寫入新尺寸並重啟 Frigate（約 1 分鐘，REXLiTE NVR 不必重啟；都回 `restarting: true`，表示這個工作進行中），否則快照與偵測會被壓扁；平台攝影機頁會顯示這個工作。只放大縮小（長寬比差 3% 以內）或 `detect` 是手動設定的尺寸，不動。另一個攝影機作業進行中時這次不改（warning `Kept the detect size of …`）。
 
 ### 記住攝影機密碼
 
@@ -186,14 +205,14 @@ OpenAPI 連不上時（`camera_openapi_off`／`camera_openapi_tls`／`camera_unr
 `recordDays` 是連續錄影保存天數（Frigate 0.16 起 `record.continuous.days`，舊版 `record.retain.days`）；`eventDays` 同時設定警報與偵測事件（`record.alerts.retain.days`、`record.detections.retain.days`）；`objects` 寫入 `objects.track`。`status` 回傳 Frigate 解析後的目前值（未設定時是 Frigate 預設：0.17 為連續 0 天、事件 10 天、只追蹤 `person`）。
 
 - 只寫有變更的欄位，每個區段（`record`、`detect`、`objects`）各以 `update_topic config/cameras/<camera>/<區段>` 即時套用，不重啟。
-- 例外：開啟錄影（原本關閉）時寫入後重啟 Frigate 並等畫面。ffmpeg 只有在啟動時錄影已開啟才會輸出錄影片段（`frigate/config/camera/camera.py`）；以 Frigate 0.17.1 容器實測，即時開啟後 40 秒沒有任何錄影檔，重啟後立即開始錄影。
+- 例外：開啟錄影（原本關閉）時寫入後重啟 Frigate 並等畫面（REXLiTE NVR 即時開始錄影，不重啟）。ffmpeg 只有在啟動時錄影已開啟才會輸出錄影片段（`frigate/config/camera/camera.py`）；以 Frigate 0.17.1 容器實測，即時開啟後 40 秒沒有任何錄影檔，重啟後立即開始錄影。
 - 寫入後以 `X-Cache-Bypass: 1` 讀回設定：Frigate 的 nginx 會快取 `/api/config` 5 秒。略過快取的這次讀取也會更新快取，接著的 `status` 就是新設定（含新名稱）。
 - `name`：顯示名稱（Frigate `friendly_name`，即 `status` 的 `label`），規則同 `add`：連續空白併成一個、去掉前後空白，須為 1–60 字且不含控制字元，否則回 `frigate_invalid_request`「請輸入 1–60 字的攝影機名稱」。沒有攝影機程序讀這個鍵，以 `requires_restart: 0`、不帶 `update_topic` 寫入：Frigate 0.17.1 的 `config/set` 在 `requires_restart` 為 0 時直接換上新的設定，`/api/config` 立即是新名稱，不重啟、錄影不中斷。只改名稱時只有這一次寫入（與目前名稱相同時不寫）；有其他即時變更時先寫名稱；與開啟錄影一起時併入重啟前的那次寫入。工作結果的 `name` 為寫入後 Frigate 的名稱。`status` 的 `bridgeVersion` 為 2 起支援（平台見到 2 才顯示「修改名稱」）。2026-12-04 以 Frigate 0.17.1 容器實測：改名工作 0.5 秒完成，之後未略過快取的 `/api/config` 與 `status` 都是新名稱，Frigate 未重啟、錄影持續。
 - Frigate 的 `/api/stats` 中 `detection_enabled` 不會反映 `/api/config/set` 的即時變更（stats 用的是啟動時的設定物件），以 `/api/config` 為準。
 
 ### 為何加入與移除都重新啟動 Frigate
 
-Frigate 0.16–0.17（含 0.17.1）的即時新增／移除不可靠，已以 Frigate 0.17.1 容器實測：
+Frigate 0.16–0.17（含 0.17.1）的即時新增／移除不可靠，已以 Frigate 0.17.1 容器實測（REXLiTE NVR 0.18.4 已修正，中樞送出同樣的要求，它即時套用、不重新啟動）：
 
 - `CameraConfigUpdateSubscriber` 在 Frigate 啟動時只有一台攝影機（新主機的範例攝影機，或第一台真實攝影機）時，只訂閱該攝影機的主題，收不到新攝影機的 `add`。物件處理執行緒因 `KeyError` 停止，錄影維護每 5 秒失敗，所有攝影機的錄影都存不下來。
 - 即時 `remove` 會停掉「最後載入」的攝影機，而不是指定的那台（`frigate/camera/maintainer.py`）。
