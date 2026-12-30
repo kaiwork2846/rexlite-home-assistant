@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import importlib.util
 import json
+import ssl
 import sys
 import types
 import unittest
@@ -34,6 +36,8 @@ for name in (
 openapi_module = sys.modules[f"{package.__name__}.vigi_openapi"]
 gate_module = sys.modules[f"{package.__name__}.lpr_gate"]
 bridge_module = sys.modules[f"{package.__name__}.frigate_bridge"]
+connection_error = openapi_module.connection_error
+DOWN = openapi_module.DOWN
 CameraError = sys.modules[f"{package.__name__}.camera_probe"].CameraError
 CAMERA_TLS = sys.modules[f"{package.__name__}.camera_probe"].CAMERA_TLS
 
@@ -128,7 +132,7 @@ class Camera:
                 return Response(200, json.dumps(RAW))
             return Response(404, "")
         if parts.port != 20443 or parts.hostname != HOST or not self.openapi:
-            raise OSError("connection refused")
+            raise ConnectionRefusedError(61, "Connection refused")
         assert kwargs["ssl"] is CAMERA_TLS
         assert kwargs["headers"]["Connection"] == "close"
         body = json.loads(kwargs["data"])
@@ -302,7 +306,64 @@ class OpenApiTests(unittest.TestCase):
         with self.assertRaises(CameraError) as caught:
             run(self.client(Camera(openapi=False)).device())
         self.assertEqual(caught.exception.code, "camera_openapi_off")
-        self.assertIn("OpenAPI", caught.exception.message)
+        self.assertEqual(
+            caught.exception.message, "攝影機 OpenAPI 連不上：20443 埠拒絕連線"
+        )
+
+    def test_only_a_refused_port_is_called_refused(self) -> None:
+        class ServerDisconnectedError(Exception):
+            """aiohttp's, by name."""
+
+        class ClientResponseError(Exception):
+            message = "Bad status line at /stok=secret"
+
+        class ClientConnectorError(OSError):
+            def __init__(self, os_error: OSError) -> None:
+                super().__init__("Cannot connect")
+                self.os_error = os_error
+
+        cases = [
+            (TimeoutError(), "camera_unreachable", "沒有回應（逾時）"),
+            (
+                ClientConnectorError(ConnectionRefusedError(61, "Refused")),
+                "camera_openapi_off",
+                "拒絕連線",
+            ),
+            (
+                ClientConnectorError(OSError(errno.EHOSTUNREACH, "No route to host")),
+                "camera_unreachable",
+                "No route to host",
+            ),
+            (
+                ClientConnectorError(ssl.SSLError("NO_SHARED_CIPHER")),
+                "camera_openapi_tls",
+                "NO_SHARED_CIPHER",
+            ),
+            (
+                ServerDisconnectedError("Server disconnected"),
+                "camera_openapi_connection",
+                "攝影機中斷了連線",
+            ),
+            (
+                OSError(errno.ECONNRESET, "Connection reset by peer"),
+                "camera_openapi_connection",
+                "攝影機中斷了連線",
+            ),
+            (
+                ClientResponseError(),
+                "camera_openapi_connection",
+                "不是正確的 HTTP",
+            ),
+            (ValueError("odd"), "camera_openapi_connection", "ValueError: odd"),
+        ]
+        for err, code, text in cases:
+            with self.subTest(type(err).__name__):
+                found = connection_error(err)
+                self.assertEqual(found.code, code)
+                self.assertIn(code, DOWN)
+                self.assertIn(text, found.reason)
+                self.assertEqual("拒絕連線" in found.message, "off" in code)
+                self.assertNotIn("secret", found.message)
 
     def test_unsupported_method(self) -> None:
         camera = Camera()

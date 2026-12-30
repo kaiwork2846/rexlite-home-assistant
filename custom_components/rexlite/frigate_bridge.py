@@ -3046,7 +3046,7 @@ class FrigateBridge:
                 if err.code not in DOWN:
                     raise
                 last = err
-        raise last or CameraError("camera_openapi_off", "OpenAPI 沒有回應")
+        raise last or CameraError("camera_unreachable", "OpenAPI 沒有回應")
 
     async def _web_ready(self, camera: str) -> bool:
         """Set up in one tap: the camera's web page API takes the hub's password,
@@ -3114,16 +3114,16 @@ class FrigateBridge:
                 await self._openapi_ready(camera)
             except CameraError as err:
                 # Name which side failed: the switch, or OpenAPI itself.
-                reason = {
-                    "camera_openapi_off": "20443 埠拒絕連線",
-                    "camera_unreachable": "沒有回應",
-                }.get(err.code, err.message)
+                reason = getattr(err, "reason", err.message)
                 with contextlib.suppress(CameraError):
-                    if (await web.openapi())["enabled"]:
-                        err = CameraError(
-                            err.code,
-                            f"已開啟但連不上（{reason}），紀錄與開閘改走攝影機網頁",
-                        )
+                    server = await web.openapi()
+                    if server["enabled"]:
+                        if server["port"] != OPENAPI_PORT:
+                            reason += f"；攝影機的 OpenAPI 埠設為 {server['port']}"
+                        text = f"已開啟但連不上（{reason}）"
+                        if result["lpr"]:
+                            text += "，紀錄與開閘改走攝影機網頁"
+                        err = CameraError(err.code, text)
                     else:
                         err = CameraError(err.code, "攝影機沒有套用 OpenAPI 開關")
                 step("openapi", err)

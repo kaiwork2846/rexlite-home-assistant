@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
 import sys
@@ -682,6 +683,47 @@ class FallbackTests(unittest.TestCase):
         result = run(bridge(camera).vigi_setup({"camera": CAMERA}))
         step = next(item for item in result["steps"] if item["id"] == "openapi")
         self.assertEqual(step["message"], "攝影機沒有套用 OpenAPI 開關")
+
+    def openapi_step(self, camera: WebCamera) -> dict:
+        result = run(bridge(camera).vigi_setup({"camera": CAMERA}))
+        return next(item for item in result["steps"] if item["id"] == "openapi")
+
+    def test_a_dropped_connection_is_not_called_refused(self) -> None:
+        camera = WebCamera(openapi_starts=False)
+        original = camera.request
+
+        def drop(method, url, **kwargs):
+            if ":20443" in str(url):
+                raise OSError(errno.ECONNRESET, "Connection reset by peer")
+            return original(method, url, **kwargs)
+
+        camera.request = drop
+        step = self.openapi_step(camera)
+        self.assertEqual(step["state"], "failed")
+        self.assertIn("20443 埠有開，但攝影機中斷了連線", step["message"])
+        self.assertIn("Connection reset by peer", step["message"])
+        self.assertNotIn("拒絕", step["message"])
+
+    def test_another_openapi_port_is_named(self) -> None:
+        camera = WebCamera(openapi_starts=False)
+        original = camera.handle
+
+        def other_port(body):
+            reply = original(body)
+            if body.get("method") == "get" and "openapi" in body:
+                reply["openapi"]["server"]["openapi_port"] = "30443"
+            return reply
+
+        camera.handle = other_port
+        camera.openapi_switch = True
+        self.assertIn("埠設為 30443", self.openapi_step(camera)["message"])
+
+    def test_plate_features_are_only_mentioned_on_plate_cameras(self) -> None:
+        camera = WebCamera(model="VIGI%20C340S", openapi_starts=False)
+        self.assertEqual(
+            self.openapi_step(camera)["message"],
+            "已開啟但連不上（20443 埠拒絕連線）",
+        )
 
 
 if __name__ == "__main__":

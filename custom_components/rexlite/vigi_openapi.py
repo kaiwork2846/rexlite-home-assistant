@@ -17,8 +17,10 @@ when the camera rejects one.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
+import re
 import ssl
 import time
 from collections.abc import Callable
@@ -35,9 +37,20 @@ TOKEN_SECONDS = 600
 DAY_NIGHT_MODES = ("auto", "day", "night")
 # What the camera's encoders take; "+" is TP-Link's smart coding.
 VIDEO_CODES = ("H264", "H265", "H264+", "H265+")
-OFF_MESSAGE = "攝影機 OpenAPI 未開啟（20443 埠拒絕連線）"
 # Failures that mean OpenAPI is not reachable, as opposed to a refused request.
-DOWN = ("camera_openapi_off", "camera_openapi_tls", "camera_unreachable")
+DOWN = (
+    "camera_openapi_off",
+    "camera_openapi_tls",
+    "camera_openapi_connection",
+    "camera_unreachable",
+)
+_NO_ROUTE = (
+    errno.EHOSTUNREACH,
+    errno.ENETUNREACH,
+    errno.EHOSTDOWN,
+    errno.ENETDOWN,
+)
+_DROPPED = (errno.ECONNRESET, errno.ECONNABORTED, errno.EPIPE)
 
 # Appendix 1 of the OpenAPI document.
 _ERRORS: dict[int, tuple[str, str]] = {
@@ -101,8 +114,54 @@ def _tls_failure(err: BaseException) -> bool:
 
 
 def _reason(err: BaseException) -> str:
-    text = str(getattr(err, "os_error", None) or err).strip()
+    source = getattr(err, "os_error", None) or getattr(err, "message", None) or err
+    # aiohttp may quote the request's address, which carries the session token.
+    text = re.sub(r"stok=[^\s'\"]+", "stok=…", " ".join(str(source).split()))
     return (text or type(err).__name__)[:120]
+
+
+class OpenApiDown(CameraError):
+    """OpenAPI could not be reached; ``reason`` is what the connection did."""
+
+    def __init__(self, code: str, reason: str) -> None:
+        super().__init__(code, f"攝影機 OpenAPI 連不上：{reason}")
+        self.reason = reason
+
+
+def connection_error(err: BaseException, port: int = OPENAPI_PORT) -> OpenApiDown:
+    """What really went wrong with a connection, never guessed.
+
+    Only a refused port means OpenAPI is off. A camera that takes the
+    connection and then drops it, or answers something other than HTTP, has the
+    port open: calling that "refused" sends the installer after the wrong fault.
+    """
+
+    if isinstance(err, TimeoutError):
+        return OpenApiDown("camera_unreachable", f"{port} 埠沒有回應（逾時）")
+    if _tls_failure(err):
+        return OpenApiDown("camera_openapi_tls", f"加密連線失敗，{_reason(err)}")
+    cause = getattr(err, "os_error", None) or err
+    number = getattr(cause, "errno", None)
+    if isinstance(cause, ConnectionRefusedError) or number == errno.ECONNREFUSED:
+        return OpenApiDown("camera_openapi_off", f"{port} 埠拒絕連線")
+    if number in _NO_ROUTE:
+        return OpenApiDown(
+            "camera_unreachable", f"中樞的網路到不了攝影機，{_reason(err)}"
+        )
+    # aiohttp's classes by name: the unit tests run without it.
+    names = {item.__name__ for item in type(err).__mro__}
+    if "ServerDisconnectedError" in names or number in _DROPPED:
+        what = f"{port} 埠有開，但攝影機中斷了連線"
+    elif "ClientResponseError" in names or "ClientPayloadError" in names:
+        what = f"{port} 埠有開，但攝影機的回應不是正確的 HTTP"
+    else:
+        what = f"{port} 埠連線失敗"
+    detail = _reason(err)
+    name = type(err).__name__
+    return OpenApiDown(
+        "camera_openapi_connection",
+        f"{what}，{name if detail == name else f'{name}: {detail}'}",
+    )
 
 
 def openapi_error(code: int) -> CameraError:
@@ -187,26 +246,21 @@ class VigiOpenApi:
                 ssl=CAMERA_TLS,
                 timeout=_timeout(seconds or self.seconds),
             ) as response:
+                status = response.status
                 data = (await response.read())[:MAX_REPLY_BYTES]
         except CameraError:
             raise
-        except TimeoutError as err:
-            raise CameraError(
-                "camera_unreachable", "攝影機沒有回應，請確認攝影機在線"
-            ) from err
-        except Exception as err:  # noqa: BLE001 - a refused port means OpenAPI is off
-            if _tls_failure(err):
-                raise CameraError(
-                    "camera_openapi_tls",
-                    f"攝影機 OpenAPI 加密連線失敗（{_reason(err)}）",
-                ) from err
-            raise CameraError("camera_openapi_off", OFF_MESSAGE) from err
+        except Exception as err:  # noqa: BLE001 - every network failure, named
+            raise connection_error(err, self.port) from err
         try:
             reply = json.loads(data)
         except ValueError:
             reply = None
         if not isinstance(reply, dict):
-            raise CameraError("camera_openapi_failed", "攝影機 OpenAPI 回應格式不正確")
+            raise CameraError(
+                "camera_openapi_failed",
+                f"攝影機 OpenAPI 回應格式不正確（HTTP {status}）",
+            )
         return reply
 
     async def _login(self) -> str:

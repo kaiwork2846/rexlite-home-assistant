@@ -176,7 +176,7 @@ Frigate 設定的 `cameras.<camera>.live.streams`（{名稱: go2rtc 串流}）�
 
 ### VIGI OpenAPI 與車牌辨識
 
-TP-Link 為 VIGI／InSight 攝影機公開的控制介面（「VIGI IPC Open API Document」V1.3；InSight LPR345Z 版第 6 章為車牌功能）。攝影機網頁「設定 → 網路設定 → OpenAPI」開啟後，HTTPS 20443 才會接受連線，埠被拒絕即視為未開啟（`camera_openapi_off`）。
+TP-Link 為 VIGI／InSight 攝影機公開的控制介面（「VIGI IPC Open API Document」V1.3；InSight LPR345Z 版第 6 章為車牌功能）。攝影機網頁「設定 → 網路設定 → OpenAPI」開啟後，HTTPS 20443 才會接受連線。連不上時訊息寫實際發生的情況：埠拒絕連線 `camera_openapi_off`；沒有回應或網路不通 `camera_unreachable`；加密連線失敗 `camera_openapi_tls`；埠有開但攝影機中斷連線、回應不是 HTTP 或其他連線錯誤 `camera_openapi_connection`（附原始錯誤）。
 
 - 認證：`POST https://IP:20443` `{"method":"doAuth","params":null}` 取得 realm／nonce，回應值為 `SHA256(SHA256(admin:realm:password):nonce:SHA256(POST:doAuth))`，第二次 `doAuth` 回 `stok`；之後每個請求 `POST https://IP:20443/stok=<stok>`，每次新連線（`Connection: close`）。`stok` 在中樞保留 10 分鐘，攝影機回 `-10002`／`-10020` 時重新登入一次。
 - 用到的方法：`getDeviceInfo`、`getDayNightMode`／`setDayNightMode`、`getVideoCode`／`setVideoCode`（V1.2 起；舊韌體回 `-10003`，該區段為 `null`）、`getSdCardStatus`、`openBarrierGate`、`lprTriggerMode`（沒有讀取方法，中樞記住平台最後設定的值）、`getUserId` + `searchLprInfo`、`downloadLprImage`。
@@ -198,7 +198,7 @@ OpenAPI 的開關、車牌辨識、Alarm Server、攝影機內建白／黑名單
 
 2026-10-29 科盛 InSight LPR345Z 實機：網頁 API 登入、車牌辨識、Alarm Server、開閘連動、名單同步皆成功；OpenAPI 開啟後 8 秒內仍連不上（0.1.41）。
 
-OpenAPI 連不上時（`camera_openapi_off`／`camera_openapi_tls`／`camera_unreachable`），一鍵設定過的攝影機（`setupAt`）改走網頁 API：開閘 `{"method":"do","alarm_output":{"lpr_manual_alarm":{"output_dev":1}}}`、辨識觸發 `license_plate_recognition.lpr_para.reg_video` 與 `alarm_input.notify_list_AI1.lpss_enabled`、車牌紀錄 `system.get_user_id` + `license_plate_recognition.search_license_plate`（回應格式與 OpenAPI `searchLprInfo` 相同）。車牌圖片在攝影機網頁是另一條媒體串流，仍只走 OpenAPI。`vigi_info.web` 表示可以改走網頁 API。
+OpenAPI 連不上時（`camera_openapi_off`／`camera_openapi_tls`／`camera_openapi_connection`／`camera_unreachable`），一鍵設定過的攝影機（`setupAt`）改走網頁 API：開閘 `{"method":"do","alarm_output":{"lpr_manual_alarm":{"output_dev":1}}}`、辨識觸發 `license_plate_recognition.lpr_para.reg_video` 與 `alarm_input.notify_list_AI1.lpss_enabled`、車牌紀錄 `system.get_user_id` + `license_plate_recognition.search_license_plate`（回應格式與 OpenAPI `searchLprInfo` 相同）。車牌圖片在攝影機網頁是另一條媒體串流，仍只走 OpenAPI。`vigi_info.web` 表示可以改走網頁 API。
 
 ### configure（攝影機設定）
 
@@ -221,4 +221,4 @@ Frigate 0.16–0.17（含 0.17.1）的即時新增／移除不可靠，已以 Fr
 
 ## 錯誤碼
 
-`message` 為可直接顯示的繁體中文。`camera_*`：`camera_invalid_request`、`camera_unreachable`、`camera_auth_failed`、`camera_uninitialized`、`camera_weak_password`、`camera_not_vigi`、`camera_already_active`、`camera_activate_failed`、`camera_onvif_failed`、`camera_stream_not_found`、`camera_rtsp_failed`、`camera_discovery_failed`、`camera_openapi_off`、`camera_openapi_failed`、`camera_not_supported`、`camera_no_storage`、`camera_busy`、`camera_locked`、`camera_search_failed`、`camera_web_failed`、`camera_web_unsupported`、`camera_alarm_server_full`、`camera_alarm_server_failed`、`camera_openapi_tls`。`frigate_*`：`frigate_unreachable`、`frigate_unsupported`、`frigate_busy`、`frigate_camera_exists`、`frigate_codec_unsupported`、`frigate_config_rejected`、`frigate_restream_failed`、`frigate_stream_not_running`、`frigate_camera_not_found`、`frigate_job_not_found`、`frigate_snapshot_failed`、`frigate_no_recordings`、`frigate_playback_failed`、`frigate_playback_busy`、`frigate_interrupted`、`frigate_failed`。
+`message` 為可直接顯示的繁體中文。`camera_*`：`camera_invalid_request`、`camera_unreachable`、`camera_auth_failed`、`camera_uninitialized`、`camera_weak_password`、`camera_not_vigi`、`camera_already_active`、`camera_activate_failed`、`camera_onvif_failed`、`camera_stream_not_found`、`camera_rtsp_failed`、`camera_discovery_failed`、`camera_openapi_off`、`camera_openapi_failed`、`camera_not_supported`、`camera_no_storage`、`camera_busy`、`camera_locked`、`camera_search_failed`、`camera_web_failed`、`camera_web_unsupported`、`camera_alarm_server_full`、`camera_alarm_server_failed`、`camera_openapi_tls`、`camera_openapi_connection`。`frigate_*`：`frigate_unreachable`、`frigate_unsupported`、`frigate_busy`、`frigate_camera_exists`、`frigate_codec_unsupported`、`frigate_config_rejected`、`frigate_restream_failed`、`frigate_stream_not_running`、`frigate_camera_not_found`、`frigate_job_not_found`、`frigate_snapshot_failed`、`frigate_no_recordings`、`frigate_playback_failed`、`frigate_playback_busy`、`frigate_interrupted`、`frigate_failed`。
