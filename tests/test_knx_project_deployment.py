@@ -898,6 +898,47 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
             self.writer._registry_restorations({"retiredEntities": retired}, new), []
         )
 
+    async def test_another_project_retires_what_it_does_not_have_until_it_is_back(self):
+        # Live 2026-12-30: 15 entities of the project before stayed unavailable.
+        old, _ = self.pairing_plans()
+        new = {
+            "projectId": "other-project",
+            "entityCount": 1,
+            "skipped": [],
+            "config": {
+                "light": [{"name": "Desk", "address": "2/0/1", "unique_id": "desk"}]
+            },
+            "entities": [
+                {"platform": "light", "uniqueId": "desk", "addresses": ["2/0/1"]}
+            ],
+        }
+        await self.deploy_plan(old)
+        lamp = self.registry_entries["switch.old-sw"]
+        lamp.name, lamp.area_id = "User lamp", "living-room"
+        self.registry_entries["binary_sensor.old-fb"].disabled_by = "user"
+        # Another KNX entity this writer never deployed is not ours to touch.
+        self.registry_entries["light.by-hand"] = types.SimpleNamespace(
+            unique_id="by-hand",
+            domain="light",
+            platform="knx",
+            config_entry_id="knx-entry",
+            disabled_by=None,
+        )
+        result = await self.deploy_plan(new)
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(lamp.disabled_by, "integration")
+        self.assertEqual(
+            self.registry_entries["binary_sensor.old-fb"].disabled_by, "user"
+        )
+        self.assertIsNone(self.registry_entries["light.by-hand"].disabled_by)
+        self.assertEqual(set(self.states), {"light.desk", "light.by-hand"})
+        self.registry_entries["binary_sensor.old-fb"].disabled_by = None
+        result = await self.deploy_plan(old)
+        self.assertEqual(result["status"], "completed", result)
+        self.assertIsNone(lamp.disabled_by)
+        self.assertEqual((lamp.name, lamp.area_id), ("User lamp", "living-room"))
+        self.assertEqual(self.registry_entries["light.desk"].disabled_by, "integration")
+
     async def test_restored_unavailable_registry_state_is_not_a_loaded_entity(self):
         await self.writer.deploy(FINGERPRINT)
         manifest = self.writer.files.read_json(m.MANIFEST)

@@ -1197,7 +1197,11 @@ class ProjectDeployer:
     def _registry_retirements(
         self, previous: dict | None, manifest: dict
     ) -> list[dict]:
-        """Retire replaced auto entities only after their replacements are loaded."""
+        """Retire the auto entities the new plan no longer has, once it is loaded.
+
+        Not only the ones another entity took the addresses of: a loop that was
+        deleted, or a whole other project, would stay unavailable for good.
+        """
         from homeassistant.helpers import entity_registry as er
 
         if not previous or previous.get("configEntryId") != manifest["configEntryId"]:
@@ -1224,7 +1228,6 @@ class ProjectDeployer:
             if (
                 identity in active
                 or identity in manual
-                or not replacements
                 or addresses.intersection(ui_addresses)
             ):
                 continue
