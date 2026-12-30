@@ -79,6 +79,29 @@ class UploadTests(unittest.TestCase):
                 projectFingerprint=digest.hexdigest(),
             )
 
+    def test_senders_cut_off_upload_makes_room_for_their_next(self):
+        data = b"PK\x03\x04abcdefgh"
+        for letter in "ab":
+            self.base["uploadId"] = letter * 32
+            self.start(data)
+        self.base["uploadId"] = "c" * 32
+        # Still being sent: nobody is pushed out.
+        with self.assertRaisesRegex(ValueError, "capacity"):
+            self.start(data)
+        for session in self.store.sessions.values():
+            session["touched"] -= m.STALE + 1
+        self.store.sessions["b" * 32]["touched"] += 1
+        # Somebody else's are not theirs to push out.
+        self.base["owner"] = "another"
+        with self.assertRaisesRegex(ValueError, "capacity"):
+            self.start(data)
+        self.base["owner"] = "operator"
+        # The one being deployed stays, however long that takes.
+        self.store.sessions["a" * 32]["consuming"] = True
+        self.store.sessions["b" * 32]["touched"] -= 2
+        self.start(data)
+        self.assertEqual(set(self.store.sessions), {"a" * 32, "c" * 32})
+
     def test_sealed_upload_is_readable_without_being_consumed(self):
         data = b"PK\x03\x04abcdefgh"
         file_id = "rexlite-" + self.base["uploadId"]

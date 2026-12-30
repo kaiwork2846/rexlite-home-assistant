@@ -15,6 +15,9 @@ DATA_KEY = "rexlite_knx_uploads"
 MAX_BYTES = 100 * 1024 * 1024
 CHUNK_BYTES = 512 * 1024
 TTL = 30 * 60
+# A sender's own upload nobody has touched for this long was cut off (a chunk is sent
+# again within seconds); it makes room for their next one.
+STALE = 60
 
 
 class ProjectUploads:
@@ -31,6 +34,19 @@ class ProjectUploads:
     def _remove(self, key):
         self.sessions.pop(key, None)
         (Path(self.directory.name) / key).unlink(missing_ok=True)
+
+    def _make_room(self, owner, now):
+        """The site's network went away before the finish: the file would keep its
+        place for half an hour, and two of those would lock the sender out."""
+        stale = [
+            key
+            for key, session in self.sessions.items()
+            if session["owner"] == owner
+            and not session.get("consuming")
+            and now - session["touched"] > STALE
+        ]
+        if stale:
+            self._remove(min(stale, key=lambda key: self.sessions[key]["touched"]))
 
     def request(self, msg):
         with self.lock:
@@ -77,6 +93,8 @@ class ProjectUploads:
                 if any(session[k] != v for k, v in metadata.items()):
                     raise ValueError("upload_metadata_mismatch")
             else:
+                if len(self.sessions) >= 2:
+                    self._make_room(owner, now)
                 if len(self.sessions) >= 2:
                     raise ValueError("upload_capacity_reached")
                 with path.open("xb"):
