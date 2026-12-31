@@ -17,7 +17,7 @@ from typing import Any
 
 MAX_GROUP_ADDRESSES = 65535
 MAX_ENTITIES = 2000
-MAPPER_REVISION = 20
+MAPPER_REVISION = 21
 
 # DPT 5.100 "fan stage": GVS BTPG air-conditioner gateways (REXLiTE ETS App
 # 0.35.0) and the HERA 7TS/3TS screens send 0 for auto and 1..4 for low,
@@ -143,6 +143,12 @@ IMPULSE_COVER = {
 # before) or with a time outside the contract's range keeps 25 s each way.
 IMPULSE_TRAVEL_TIME = re.compile(r"travel_down=(\d+) travel_up=(\d+)\s*$")
 IMPULSE_TRAVEL_TIME_RANGE = (3, 300)
+
+# A motorized window has a curtain's roles and addresses. What it is rides on
+# the up/down address's Description too (REXLiTE ETS App 0.66.2, contract
+# 3.5.0): the room, then " · device_class=window". Only classes named here are
+# taken; without one the cover has no device class, as before.
+COVER_DEVICE_CLASS = re.compile(r"(?:^|\s)device_class=(window)\s*$")
 
 # Longest suffix wins. A separator and a non-empty exact prefix are required.
 # This supports existing installer naming without combining vaguely similar
@@ -1057,6 +1063,13 @@ class _Planner:
             return {}
         return {"travelling_time_down": down, "travelling_time_up": up}
 
+    def _cover_device_class(self, address: str | None) -> dict[str, str]:
+        description = self.groups.get(address, {}).get("description")
+        if not isinstance(description, str):
+            return {}
+        match = COVER_DEVICE_CLASS.search(description)
+        return {"device_class": match[1]} if match else {}
+
     def _group(
         self,
         name: str,
@@ -1267,6 +1280,8 @@ class _Planner:
             for address in mentioned:
                 self.issues.setdefault(address, "incompatible_function_roles")
             return
+        if platform == "cover":
+            fields |= self._cover_device_class(fields.get("move_long_address"))
         self._add(platform, name, fields, source)
 
     def _non_entity_member(self, function_name: str, address: str) -> bool:

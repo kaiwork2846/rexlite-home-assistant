@@ -1595,6 +1595,29 @@ class KNXProjectMappingTests(unittest.TestCase):
                 # Only the dry-contact curtain reads a Description.
                 self.assertNotIn("travelling_time_down", covers["1F-客廳-窗簾1"])
 
+    def test_window_is_told_from_a_curtain_by_the_up_down_description(self):
+        # ETS App 0.66.2: same roles and addresses as a curtain, so the
+        # up/down address says it; any other text leaves a plain cover.
+        cases = {
+            "客廳 · device_class=window": "window",
+            "客廳": None,
+            None: None,
+            "客廳 · device_class=garage": None,
+            "客廳 · device_class=window 2": None,
+        }
+        for description, expected in cases.items():
+            with self.subTest(description=description):
+                p, table = contract_v1_project()
+                ga = p["group_addresses"][table[("1F-客廳-窗簾1", "上下")]]
+                if description is None:
+                    ga.pop("description", None)
+                else:
+                    ga["description"] = description
+                result = mapper.plan_project(p)
+                covers = {row["name"]: row for row in result["config"]["cover"]}
+                self.assertEqual(covers["1F-客廳-窗簾1"].get("device_class"), expected)
+                self.assertEqual(covers["2F-主臥-窗簾1"]["device_class"], "blind")
+
     def test_impulse_curtain_without_wall_buttons_stays_three_buttons(self):
         # Projects from before the wall-button members (contract 2026-10-02)
         # have no up/down to drive: HA keeps writing the impulses directly.
